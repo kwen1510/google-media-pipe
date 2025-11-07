@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MediaPipe Hands – Finger Painter</title>
+  <style>
+    body {
+      background: #111;
+      color: #fff;
+      text-align: center;
+      font-family: system-ui, sans-serif;
+      margin: 0;
+      padding: 0;
+    }
+    h2 { margin-top: 12px; }
+    .stage {
+      position: relative;
+      width: min(90vw, 640px);
+      aspect-ratio: 4 / 3;
+      margin: 24px auto 0;
+    }
+    video {
+      display: none;
+    }
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border-radius: 12px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+      transform: scaleX(-1);
+      transform-origin: center;
+    }
+    #output { z-index: 1; }
+    #paint {
+      z-index: 2;
+      pointer-events: none;
+    }
+    #modeIndicator {
+      margin-top: 12px;
+      font-size: 1rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #00ff88;
+    }
+    .instructions {
+      margin: 16px auto 0;
+      max-width: 480px;
+      font-size: 0.9rem;
+      line-height: 1.5;
+      color: #ccc;
+    }
+  </style>
+</head>
+
+<body>
+  <h2>🖐️ Finger Painter (MediaPipe Hands)</h2>
+  <div class="stage">
+    <video id="video" autoplay playsinline></video>
+    <canvas id="output"></canvas>
+    <canvas id="paint"></canvas>
+  </div>
+  <div id="modeIndicator">Mode: Idle</div>
+  <p class="instructions">
+    Raise only your index finger to draw. Open your palm to switch to the eraser.
+  </p>
+
+  <script type="module">
+    import {
+      FilesetResolver,
+      HandLandmarker,
+      DrawingUtils
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("output");
+    const paintCanvas = document.getElementById("paint");
+    const ctx = canvas.getContext("2d");
+    const paintCtx = paintCanvas.getContext("2d");
+    const modeIndicator = document.getElementById("modeIndicator");
+
+    const PEN_COLOR = "#ff5c8d";
+    const PEN_WIDTH = 6;
+
+    let lastPenPoint = null;
+    let currentMode = "idle";
+
+    async function main() {
+      // 1️⃣ Load WASM runtime
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+
+      // 2️⃣ Create the hand landmarker
+      const handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          // ✅ Correct hosted model (Google official)
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+        },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      });
+
+      // 3️⃣ Start webcam
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      video.srcObject = stream;
+      await waitForVideoMetadata();
+      await video.play();
+
+      resizeCanvases();
+
+      const drawer = new DrawingUtils(ctx);
+
+      // 4️⃣ Continuous detection loop
+      async function detect() {
+        const now = performance.now();
+        const result = await handLandmarker.detectForVideo(video, now);
+
+        renderVideoFrame(drawer, result);
+        handleDrawingGesture(result);
+
+        requestAnimationFrame(detect);
+      }
+
+      requestAnimationFrame(detect);
+    }
+
+    function waitForVideoMetadata() {
+      return new Promise(resolve => {
+        if (video.readyState >= 2) {
+          resolve();
+        } else {
+          video.addEventListener("loadeddata", resolve, { once: true });
+        }
+      });
+    }
+
+    function resizeCanvases() {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      paintCanvas.width = video.videoWidth;
+      paintCanvas.height = video.videoHeight;
+    }
+
+    function renderVideoFrame(drawer, result) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      if (!result.landmarks) return;
+
+      for (const landmarks of result.landmarks) {
+        drawer.drawLandmarks(landmarks, { color: "#00FF88", radius: 3 });
+        drawer.drawConnectors(
+          landmarks,
+          HandLandmarker.HAND_CONNECTIONS,
+          { color: "#00FF88", lineWidth: 2 }
+        );
+      }
+    }
+
+    function handleDrawingGesture(result) {
+      if (!result.landmarks || !result.landmarks.length) {
+        setMode("idle");
+        lastPenPoint = null;
+        return;
+      }
+
+      let gesture = { mode: "idle", point: null, landmarks: null };
+
+      // Prioritize eraser over pen when both gestures are visible.
+      for (const landmarks of result.landmarks) {
+        const fingerState = detectFingerState(landmarks);
+        const point = landmarks[8];
+
+        if (isPalm(fingerState)) {
+          gesture = { mode: "eraser", point, landmarks };
+          break;
+        }
+
+        if (isIndexOnly(fingerState) && gesture.mode !== "pen") {
+          gesture = { mode: "pen", point, landmarks };
+        }
+      }
+
+      applyGesture(gesture);
+    }
+
+    function detectFingerState(landmarks) {
+      const fingerTipIds = { index: 8, middle: 12, ring: 16, pinky: 20 };
+      const fingerPipIds = { index: 6, middle: 10, ring: 14, pinky: 18 };
+      const state = {};
+
+      for (const finger of Object.keys(fingerTipIds)) {
+        const tip = landmarks[fingerTipIds[finger]];
+        const pip = landmarks[fingerPipIds[finger]];
+        state[finger] = tip.y < pip.y;
+      }
+
+      return state;
+    }
+
+    function isIndexOnly(state) {
+      return state.index && !state.middle && !state.ring && !state.pinky;
+    }
+
+    function isPalm(state) {
+      return state.index && state.middle && state.ring && state.pinky;
+    }
+
+    function applyGesture({ mode, point, landmarks }) {
+      setMode(mode);
+
+      if (!point) {
+        lastPenPoint = null;
+        return;
+      }
+
+      const canvasPoint = toCanvasPoint(point);
+
+      if (mode === "pen") {
+        drawLine(canvasPoint);
+      } else if (mode === "eraser") {
+        erasePalm(landmarks);
+        lastPenPoint = null;
+      } else {
+        lastPenPoint = null;
+      }
+    }
+
+    function toCanvasPoint(landmark) {
+      return {
+        x: landmark.x * canvas.width,
+        y: landmark.y * canvas.height
+      };
+    }
+
+    function drawLine(point) {
+      paintCtx.strokeStyle = PEN_COLOR;
+      paintCtx.lineWidth = PEN_WIDTH;
+      paintCtx.lineJoin = "round";
+      paintCtx.lineCap = "round";
+
+      if (!lastPenPoint) {
+        lastPenPoint = point;
+        paintCtx.fillStyle = PEN_COLOR;
+        paintCtx.beginPath();
+        paintCtx.arc(point.x, point.y, PEN_WIDTH / 2, 0, Math.PI * 2);
+        paintCtx.fill();
+        return;
+      }
+
+      paintCtx.beginPath();
+      paintCtx.moveTo(lastPenPoint.x, lastPenPoint.y);
+      paintCtx.lineTo(point.x, point.y);
+      paintCtx.stroke();
+
+      lastPenPoint = point;
+    }
+
+    function erasePalm(landmarks) {
+      if (!landmarks) return;
+
+      const palmIndices = [0, 1, 2, 5, 9, 13, 17];
+      const palmPoints = palmIndices
+        .map(i => toCanvasPoint(landmarks[i]))
+        .filter(Boolean);
+
+      if (palmPoints.length < 3) return;
+
+      paintCtx.save();
+      paintCtx.globalCompositeOperation = "destination-out";
+      paintCtx.beginPath();
+      paintCtx.moveTo(palmPoints[0].x, palmPoints[0].y);
+      for (let i = 1; i < palmPoints.length; i++) {
+        paintCtx.lineTo(palmPoints[i].x, palmPoints[i].y);
+      }
+      paintCtx.closePath();
+      paintCtx.fill();
+      paintCtx.restore();
+    }
+
+    function setMode(mode) {
+      if (currentMode === mode) return;
+      currentMode = mode;
+      modeIndicator.textContent = `Mode: ${mode.charAt(0).toUpperCase() + mode.slice(1)}`;
+    }
+
+    main().catch(err => {
+      console.error("❌ Error initializing MediaPipe Hands:", err);
+    });
+  </script>
+</body>
+</html>
